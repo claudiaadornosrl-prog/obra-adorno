@@ -2731,8 +2731,196 @@ async function probarRecordatorio(){
   window.borrarArchivo = conPermiso((id, tipo) => tipo === 'pago' ? 'pagos' : 'archivos', window.borrarArchivo, 'borrarArchivo');
 })();
 
+// ═══ Clodi · precargas (1-dic-2026, JP: «que Clodi te pueda ayudar con todas las precargas de las funciones de los módulos»;
+//     guía común _shared/ACCIONES_CLODI.md) ═══
+// Clodi PREPARA: abre la ventana de Obra y completa los campos. La persona revisa, puede adjuntar el archivo con el clip y lo
+// manda con «Enviar» en la tarjeta de Clodi (corre el mismo Guardar de la ventana, con su permiso del Hub y «Registra quién»)
+// o con el Guardar de la ventana. Nada de borrar, aprobar, rechazar ni confirmar pedidos de pago.
+const _clN = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+const _clISO = /^\d{4}-\d{2}-\d{2}$/;
+const _clF = f => (f || '').split('-').reverse().join('/');
+async function _clEsperar(id, ms = 6000){ const t0 = Date.now(); while (!document.getElementById(id) && Date.now() - t0 < ms) await new Promise(r => setTimeout(r, 100)); return document.getElementById(id); }
+function _clPoner(id, v, ev = 'change'){ const e = document.getElementById(id); if (!e) return false; e.value = v; e.dispatchEvent(new Event(ev, { bubbles: true })); return true; }
+function _clResaltar(re){
+  const b = [...document.querySelectorAll('#ov button')].find(x => re.test(x.getAttribute('onclick') || '')); if (!b) return;
+  b.classList.add('asist-resalta'); setTimeout(() => b.classList.remove('asist-resalta'), 4000); try { b.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (_) {}
+}
+const _clActivas = () => TAREAS.filter(t => t.estado !== 'cancelada');
+function _clBuscar(lista, dicho, texto, nombre, que){   // todas las palabras dichas tienen que estar en el texto del renglón
+  const exacto = lista.filter(x => _clN(nombre(x)) === _clN(dicho)); if (exacto.length === 1) return { x: exacto[0] };
+  const pal = _clN(dicho).split(' ').filter(w => w.length > 1); if (!pal.length) return { error: `no entendí qué ${que}` };
+  let c = lista.filter(x => pal.every(w => _clN(texto(x)).includes(w)));
+  if (c.length > 1){ const ex = c.filter(x => _clN(nombre(x)) === _clN(dicho)); if (ex.length === 1) c = ex; }
+  if (!c.length) return { error: `no encuentro ${que} «${dicho}»` };
+  if (c.length > 1) return { error: `hay varias que coinciden con «${dicho}»: ${c.slice(0, 6).map(nombre).join(', ')}. Decime cuál` };
+  return { x: c[0] };
+}
+const _clNomTarea = t => t.titulo_corto || t.titulo;
+const _clTarea = dicho => _clBuscar(_clActivas(), dicho, t => (t.titulo || '') + ' ' + (t.titulo_corto || ''), _clNomTarea, 'la tarea');
+const _clFacturasPend = () => ARCHIVOS.filter(a => a.tipo === 'factura' && a.estado === 'pendiente');
+const _clNomFactura = a => (a.proveedor ? a.proveedor + ' · ' : '') + a.nombre + ' · ' + plata(a.importe);
+// (1-dic, charla de Clodi) la Edge corta cada descripcion a 700 caracteres y descarta la acción si parametros pasa los 4000:
+// las tareas y facturas van como enum del parámetro (hasta 40; con más, texto libre que se busca por palabras)
+const _CL_TOPE = 40;
+function _clEnum(nombres, desc){
+  const L = [...new Set(nombres.map(x => String(x).slice(0, 60)))];
+  return L.length && L.length <= _CL_TOPE ? { type: 'string', description: desc, enum: L } : { type: 'string', description: desc + ' (el nombre como figura, o parte)' };
+}
+const _clParamTarea = desc => _clEnum(_clActivas().map(_clNomTarea), desc);
+// si con las listas el JSON de parametros pasa de 3600 (la Edge descarta la acción arriba de 4000), primero la factura y
+// después la tarea quedan como texto libre
+function _clCaber(par){
+  for (const k of ['factura', 'tarea']){
+    if (JSON.stringify(par).length <= 3600) break;
+    const pr = par.properties[k]; if (pr && pr.enum){ delete pr.enum; pr.description += ' (el nombre como figura, o parte)'; }
+  }
+  return par;
+}
+async function _clContar(tabla, filtro){
+  let q = sb.from(tabla).select('id', { count: 'exact', head: true }); for (const [k, v] of Object.entries(filtro)) q = q.eq(k, v);
+  const { count, error } = await q; return error ? null : (count || 0);
+}
+const _clNoSeGuardo = { ok: false, error: 'no se guardó (lo cancelaste o hubo un problema: mirá el aviso en la pantalla)' };
+
+// presupuesto, factura o pago: la misma ventana «Subir a la obra» del ➕ de Archivos (el archivo es opcional)
+async function _clPrepGeneral(tipo, p){
+  const prov = String(p.proveedor || '').trim(), imp = Number(p.importe);
+  if (!prov) return { ok: false, error: tipo === 'pago' ? 'falta a quién se le pagó' : 'falta el proveedor' };
+  if (!(imp > 0)) return { ok: false, error: 'falta el importe (tiene que ser mayor que cero)' };
+  if (p.fecha && !_clISO.test(p.fecha)) return { ok: false, error: 'no entendí la fecha' };
+  if (tipo === 'pago' && p.fecha && p.fecha > hoyAR()) return { ok: false, error: 'la fecha del pago no puede ser posterior a hoy' };
+  let t = null, fac = null;
+  if (p.tarea){ const m = _clTarea(p.tarea); if (m.error) return { ok: false, error: m.error }; t = m.x; }
+  if (tipo === 'pago' && p.factura){
+    const m = _clBuscar(_clFacturasPend(), p.factura, a => `${a.nombre} ${a.proveedor || ''} ${a.notas || ''}`, _clNomFactura, 'la factura por pagar');
+    if (m.error) return { ok: false, error: m.error }; fac = m.x;
+  }
+  switchTab('archivos'); subirGeneral(tipo, fac ? fac.id : undefined);
+  if (!await _clEsperar('g-prov')) return { ok: false, error: 'no se abrió la ventana para cargarlo' };
+  _clPoner('g-prov', prov, 'input'); _clPoner('g-imp', fmtMonto(imp), 'input');
+  if (p.fecha) _clPoner('g-fecha', p.fecha);
+  if (t) _clPoner('g-tarea', String(t.id));
+  if (tipo === 'pago' && p.medio) _clPoner('g-medio', p.medio);
+  if (p.notas) _clPoner('g-notas', String(p.notas).slice(0, 300), 'input');
+  _clResaltar(/guardarGeneral\(/);
+  const det = [`fecha ${_clF(p.fecha || hoyAR())}`, tipo === 'pago' && (p.medio || 'Transferencia'), fac && `marca pagada la factura ${_clNomFactura(fac)}`,
+    t && `tarea «${_clNomTarea(t)}»`, p.notas && `«${String(p.notas).slice(0, 120)}»`].filter(Boolean).join(' · ');
+  return { ok: true, resumen: `${tipo === 'pago' ? 'pago a ' + prov : tipo + ' de ' + prov} por ${plata(imp)} · ${det}. El archivo es opcional: si lo tenés, adjuntalo con el clip de la ventana antes de mandar.`
+    + (tipo === 'pago' ? ' Al mandarlo, al arquitecto le llega el mail con el detalle.' : '') };
+}
+async function _clConfGeneral(accion, tipo, p, listo){
+  const g = document.getElementById('g-tipo');
+  if (!document.getElementById('g-prov') || !g || g.value !== tipo){ const r = await accion.preparar(p); if (!r.ok) return r; }
+  const antes = await _clContar('obra_archivos', { obra_id: OBRA.id, tipo });
+  await window.guardarGeneral();
+  const despues = await _clContar('obra_archivos', { obra_id: OBRA.id, tipo });
+  return antes != null && despues > antes ? { ok: true, mensaje: listo } : _clNoSeGuardo;
+}
+const _clParamsPlata = (quien, extra) => _clCaber({ type: 'object', properties: Object.assign({
+    proveedor: { type: 'string', description: quien },
+    importe: { type: 'number', description: 'Importe en pesos, solo el número (por ej. 1250000)' },
+    fecha: { type: 'string', description: 'AAAA-MM-DD; si no la dijo, hoy' },
+    tarea: _clParamTarea('Tarea de la obra a la que corresponde (opcional)'),
+    notas: { type: 'string', description: 'Qué incluye, nº de factura, anticipo o saldo… (opcional)' } }, extra || {}),
+  required: ['proveedor', 'importe'] });
+
+window.ADORNO_ACCIONES = (window.ADORNO_ACCIONES || []).concat([
+{
+  nombre: 'crear_tarea',
+  get descripcion(){ return 'Prepara una tarea NUEVA de la obra en la ventana «Nueva tarea» (pestaña Tareas): título, detalle, rubro, prioridad, fecha límite y grupo que la trabaja; sale con las etapas sugeridas tildadas (la persona puede destildar). La persona la revisa y la guarda. No cambia ni borra tareas que ya existen.'; },
+  parametros: { type: 'object', properties: {
+      titulo: { type: 'string', description: 'Qué hay que hacer, por ej. «Pintar el frente»' },
+      titulo_corto: { type: 'string', description: 'Nombre corto para el círculo, hasta 24 letras (opcional)' },
+      detalle: { type: 'string', description: 'Medidas, materiales, a quién pedirle (opcional)' },
+      rubro: { type: 'string', enum: RUBROS },
+      prioridad: { type: 'string', enum: ['alta', 'normal', 'baja'] },
+      fecha_limite: { type: 'string', description: 'AAAA-MM-DD (opcional)' },
+      grupo: { type: 'string', description: 'Quién la trabaja: nombres separados por coma (opcional)' } },
+    required: ['titulo'] },
+  disponible: () => !!OBRA && ve('tareas'),
+  async preparar(p){
+    const tit = String(p.titulo || '').trim(); if (!tit) return { ok: false, error: 'falta qué hay que hacer' };
+    if (p.fecha_limite && !_clISO.test(p.fecha_limite)) return { ok: false, error: 'no entendí la fecha límite' };
+    if (p.rubro && !RUBROS.includes(p.rubro)) return { ok: false, error: 'el rubro tiene que ser uno de estos: ' + RUBROS.join(', ') };
+    if (p.prioridad && !['alta', 'normal', 'baja'].includes(p.prioridad)) return { ok: false, error: 'la prioridad es alta, normal o baja' };
+    switchTab('tablero'); abrirTarea();
+    if (!await _clEsperar('n-etapas')) return { ok: false, error: 'no se abrió la ventana de tarea nueva' };
+    _clPoner('m-titulo', tit.slice(0, 200), 'input');
+    if (p.titulo_corto) _clPoner('m-tcorto', String(p.titulo_corto).slice(0, 24), 'input');
+    if (p.detalle) _clPoner('m-desc', String(p.detalle).slice(0, 2000), 'input');
+    if (p.rubro) _clPoner('m-rubro', p.rubro);
+    if (p.prioridad) _clPoner('m-prio', p.prioridad);
+    if (p.fecha_limite) _clPoner('m-fecha', p.fecha_limite);
+    if (p.grupo){ document.getElementById('n-grupo-row').style.display = 'flex'; _clPoner('m-grupo', String(p.grupo).slice(0, 200), 'input'); }
+    _clResaltar(/guardarTarea\(/);
+    const det = [p.rubro && 'rubro ' + p.rubro, p.prioridad && 'prioridad ' + p.prioridad, p.fecha_limite && 'para el ' + _clF(p.fecha_limite), p.grupo && 'la trabaja ' + p.grupo].filter(Boolean);
+    return { ok: true, resumen: `tarea nueva «${tit}»` + (det.length ? ' · ' + det.join(' · ') : '') + ' · con las 8 etapas sugeridas tildadas' };
+  },
+  async confirmar(p){
+    if (!document.getElementById('n-etapas')){ const r = await this.preparar(p); if (!r.ok) return r; }
+    const antes = await _clContar('obra_tareas', { obra_id: OBRA.id });
+    await window.guardarTarea(0);
+    const despues = await _clContar('obra_tareas', { obra_id: OBRA.id });
+    return antes != null && despues > antes ? { ok: true, mensaje: 'Listo, la tarea quedó creada en Tareas.' } : _clNoSeGuardo;
+  },
+},
+{
+  nombre: 'escribir_novedad',
+  get descripcion(){ return 'Prepara una novedad (comentario) en el detalle de UNA tarea que ya existe: abre la ficha de la tarea y deja escrito el texto en «Agregar al detalle…». Sirve para contarle al equipo cómo va, qué falta o qué se decidió. La persona la revisa y la manda; al mandarla, Obra le pregunta si con eso se terminó alguna etapa. Para tareas nuevas usar crear_tarea.'; },
+  get parametros(){ return _clCaber({ type: 'object', properties: {
+      tarea: _clParamTarea('La tarea que ya existe'),
+      texto: { type: 'string', description: 'Lo que hay que contar, con las palabras de la persona' } },
+    required: ['tarea', 'texto'] }); },
+  disponible: () => !!OBRA && ve('novedades') && _clActivas().length > 0,
+  async preparar(p){
+    const txt = String(p.texto || '').trim(); if (!txt) return { ok: false, error: 'falta qué querés contar' };
+    const m = _clTarea(p.tarea); if (m.error) return { ok: false, error: m.error };
+    switchTab('tablero'); abrirTarea(m.x.id, 'detalle');
+    if (!await _clEsperar('m-nov')) return { ok: false, error: 'no se abrió la ficha de la tarea' };
+    _clPoner('m-nov', txt.slice(0, 1000), 'input');
+    _clResaltar(/agregarNovedad\(/);
+    return { ok: true, resumen: `novedad en la tarea «${_clNomTarea(m.x)}»: «${txt.slice(0, 200)}»` };
+  },
+  async confirmar(p){
+    const m = _clTarea(p.tarea); if (m.error) return { ok: false, error: m.error };
+    const inp = document.getElementById('m-nov');
+    if (!inp || !inp.value.trim()){ const r = await this.preparar(p); if (!r.ok) return r; }
+    const antes = await _clContar('obra_novedades', { tarea_id: m.x.id, tipo: 'comentario' });
+    await window.agregarNovedad(m.x.id);
+    const despues = await _clContar('obra_novedades', { tarea_id: m.x.id, tipo: 'comentario' });
+    return antes != null && despues > antes ? { ok: true, mensaje: `Listo, la novedad quedó en «${_clNomTarea(m.x)}».` } : _clNoSeGuardo;
+  },
+},
+{
+  nombre: 'cargar_presupuesto',
+  get descripcion(){ return 'Prepara la carga de un PRESUPUESTO de un proveedor (proveedor, importe, fecha, tarea y notas) en la ventana «Subir a la obra» de Archivos. El archivo (PDF o foto) es opcional y lo adjunta la persona antes de mandar. No aprueba ni rechaza presupuestos.'; },
+  get parametros(){ return _clParamsPlata('Proveedor que pasó el presupuesto'); },
+  disponible: () => !!OBRA && ve('archivos'),
+  preparar(p){ return _clPrepGeneral('presupuesto', p); },
+  confirmar(p){ return _clConfGeneral(this, 'presupuesto', p, 'Listo, el presupuesto quedó cargado (Archivos → Presupuestos).'); },
+},
+{
+  nombre: 'cargar_factura',
+  get descripcion(){ return 'Prepara la carga de una FACTURA o ticket de lo comprado para la obra (proveedor, importe, fecha, tarea y notas) en la ventana «Subir a la obra» de Archivos. El archivo es opcional y lo adjunta la persona antes de mandar. No la marca como pagada.'; },
+  get parametros(){ return _clParamsPlata('Proveedor de la factura'); },
+  disponible: () => !!OBRA && ve('archivos'),
+  preparar(p){ return _clPrepGeneral('factura', p); },
+  confirmar(p){ return _clConfGeneral(this, 'factura', p, 'Listo, la factura quedó cargada (Archivos → Facturas).'); },
+},
+{
+  nombre: 'registrar_pago',
+  descripcion: 'Prepara el REGISTRO de un pago que Adorno YA hizo (al arquitecto o a un proveedor de la obra): a quién, importe, fecha, medio, la factura que cancela (si la dijo) y la tarea, en la ventana «Subir a la obra» de Archivos. No paga nada: deja anotado lo pagado. El comprobante es opcional y lo adjunta la persona. Al mandarlo, al arquitecto le llega un mail con el detalle y, si eligió factura, esa factura queda marcada como pagada.',
+  get parametros(){ return _clParamsPlata('A quién se le pagó (el arquitecto o el proveedor)', {
+    medio: { type: 'string', enum: ['Transferencia', 'Efectivo', 'Cheque', 'Mercado Pago', 'Otro'] },
+    factura: _clEnum(_clFacturasPend().map(_clNomFactura), 'La factura por pagar que cancela este pago (opcional)') }); },
+  disponible: () => !!OBRA && ve('pagos'),
+  preparar(p){ return _clPrepGeneral('pago', p); },
+  confirmar(p){ return _clConfGeneral(this, 'pago', p, 'Listo, el pago quedó registrado (Archivos → Pagos).'); },
+},
+]);
+
 </script>
-<script src="manual.js?v=19"></script>
+<script src="manual.js?v=20"></script>
 <script src="adorno-tablas.js?v=cae6bdbf"></script>
 </body>
 </html>
